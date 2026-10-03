@@ -1,0 +1,415 @@
+from __future__ import annotations
+
+import asyncio
+from abc import ABC, abstractmethod
+from concurrent.futures import Executor
+from dataclasses import dataclass, field
+from functools import partial
+from time import perf_counter
+from typing import Any, Callable, Generic, Mapping, Optional, TypeVar
+
+import numpy as np
+
+import gymnasium as gym
+from gymnasium.spaces import Space
+
+from decisionworld.structured import StructuredActionClient
+from decisionworld.vision import MultimodalInput
+from decisionworld.wrappers import DecisionSpec
+
+ObservationT = TypeVar("ObservationT")
+ActionT = TypeVar("ActionT")
+
+
+def _identity_state(
+    observation: ObservationT,
+    info: Mapping[str, Any],
+) -> ObservationT:
+    return observation
+
+
+def _decision_spec(env: Any) -> DecisionSpec[Any]:
+    getter = getattr(env, "get_wrapper_attr", None)
+    try:
+        spec = (
+            getter("decision_spec")
+            if getter is not None
+            else getattr(env, "decision_spec")
+        )
+    except (AttributeError, gym.error.Error) as error:
+        raise PolicyError(
+            "environment has no DecisionWrapper; provide decision metadata"
+        ) from error
+    if not isinstance(spec, DecisionSpec):
+        raise PolicyError("environment decision_spec has the wrong type")
+    return spec
+
+
+class PolicyError(Exception):
+    """Base class for policy execution errors."""
+
+
+class InvalidPolicyActionError(PolicyError):
+    """Raised when a policy returns an action outside its declared space."""
+
+    def __init__(self, action: Any) -> None:
+        self.action = action
+        super().__init__(f"policy returned an invalid action: {action!r}")
+
+
+@dataclass(frozen=True)
+class PolicyDecision(Generic[ActionT]):
+    """One complete policy action plus serializable diagnostics."""
+
+    action: ActionT
+    info: Mapping[str, Any] = field(default_factory=dict)
+
+
+class PolicyBase(ABC, Generic[ObservationT, ActionT]):
+    """Shared configuration and reset contract for policies."""
+
+    def __init__(
+        self,
+        observation_space: Space[ObservationT],
+        action_space: Space[ActionT],
+    ) -> None:
+        self.observation_space = observation_space
+        self.action_space = action_space
+
+    def reset(
+        self,
+        *,
+        seed: Optional[int] = None,
+        options: Optional[Mapping[str, Any]] = None,
+    ) -> None:
+        """Reset episode-local state and policy randomness."""
+
+
+class SyncPolicy(PolicyBase[ObservationT, ActionT], ABC):
+    """A policy whose decision is available without awaiting."""
+
+    @abstractmethod
+    def act(
+        self,
+        observation: ObservationT,
+        *,
+        info: Optional[Mapping[str, Any]] = None,
+    ) -> PolicyDecision[ActionT]:
+        """Return one complete synchronous decision."""
+        ...
+
+    def close(self) -> None:
+        """Release synchronous resources."""
+
+
+class AsyncPolicy(PolicyBase[ObservationT, ActionT], ABC):
+    """A policy whose decision may suspend the caller."""
+
+    @abstractmethod
+    async def act(
+        self,
+        observation: ObservationT,
+        *,
+        info: Optional[Mapping[str, Any]] = None,
+    ) -> PolicyDecision[ActionT]:
+        """Return one complete asynchronous decision."""
+        ...
+
+    async def aclose(self) -> None:
+        """Release asynchronous resources."""
+
+
+@dataclass(frozen=True)
+class StructuredChoiceSpec(Generic[ActionT]):
+    """One provider-neutral choice request prepared by a domain policy."""
+
+    state: Any
+    instructions: str
+    criteria: Mapping[str, Any]
+    decode: Callable[[str], ActionT]
+    normalize: Callable[[str], str] = str.strip
+    info: Mapping[str, Any] = field(default_factory=dict)
+    on_valid: Optional[Callable[[str, ActionT], Mapping[str, Any]]] = None
+
+
+class StructuredChoicePolicy(
+    AsyncPolicy[ObservationT, ActionT],
+    ABC,
+    Generic[ObservationT, ActionT],
+):
+    """Shared choose/decode/validate flow for structured-action policies."""
+
+    def __init__(
+        self,
+        observation_space: Space[ObservationT],
+        action_space: Space[ActionT],
+        *,
+        client: StructuredActionClient,
+    ) -> None:
+        super().__init__(observation_space, action_space)
+        self.client = client
+
+    @abstractmethod
+    async def prepare_choice(
+        self,
+        observation: ObservationT,
+        *,
+        info: Optional[Mapping[str, Any]] = None,
+    ) -> StructuredChoiceSpec[ActionT]:
+        """Build one choice request and its domain-specific decoder."""
+
+    async def act(
+        self,
+        observation: ObservationT,
+        *,
+        info: Optional[Mapping[str, Any]] = None,
+    ) -> PolicyDecision[ActionT]:
+        spec = await self.prepare_choice(observation, info=info)
+        started_at = perf_counter()
+        result = await self.client.choose(
+            state=spec.state,
+            instructions=spec.instructions,
+            criteria=spec.criteria,
+        )
+        choice = spec.normalize(result.choice)
+        action = spec.decode(choice)
+        if not self.action_space.contains(action):
+            raise InvalidPolicyActionError(action)
+        valid_info = {} if spec.on_valid is None else spec.on_valid(choice, action)
+        return PolicyDecision(
+            action=action,
+            info={
+                **result.info,
+                **spec.info,
+                **valid_info,
+                "choice": choice,
+                "latency_seconds": perf_counter() - started_at,
+            },
+        )
+
+    async def aclose(self) -> None:
+        await self.client.aclose()
+
+
+class Policy(
+    StructuredChoicePolicy[ObservationT, ActionT],
+    Generic[ObservationT, ActionT],
+):
+    """Configurable structured policy over environment-owned observations."""
+
+    def __init__(
+        self,
+        observation_space: Space[ObservationT],
+        action_space: Space[ActionT],
+        *,
+        client: StructuredActionClient,
+        instructions: str,
+        criteria: Mapping[str, Any],
+        decode: Callable[[str], ActionT],
+        state_encoder: Callable[
+            [ObservationT, Mapping[str, Any]], Any
+        ] = _identity_state,
+        normalize: Callable[[str], str] = str.strip,
+    ) -> None:
+        super().__init__(observation_space, action_space, client=client)
+        self.instructions = instructions
+        self.criteria = criteria
+        self.decode = decode
+        self.state_encoder = state_encoder
+        self.normalize = normalize
+
+    @classmethod
+    def from_env(
+        cls,
+        env: gym.Env[ObservationT, ActionT],
+        *,
+        client: StructuredActionClient,
+        state_encoder: Callable[
+            [ObservationT, Mapping[str, Any]], Any
+        ] = _identity_state,
+        normalize: Callable[[str], str] = str.strip,
+    ) -> "Policy[ObservationT, ActionT]":
+        spec = _decision_spec(env)
+        return cls(
+            env.observation_space,
+            env.action_space,
+            client=client,
+            instructions=spec.instructions,
+            criteria=spec.criteria,
+            decode=spec.decode,
+            state_encoder=state_encoder,
+            normalize=normalize,
+        )
+
+    async def prepare_choice(
+        self,
+        observation: ObservationT,
+        *,
+        info: Optional[Mapping[str, Any]] = None,
+    ) -> StructuredChoiceSpec[ActionT]:
+        environment_info = info or {}
+        return StructuredChoiceSpec(
+            state=self.state_encoder(observation, environment_info),
+            instructions=self.instructions,
+            criteria=self.criteria,
+            decode=self.decode,
+            normalize=self.normalize,
+        )
+
+
+class VisionPolicy(
+    Policy[ObservationT, ActionT],
+    Generic[ObservationT, ActionT],
+):
+    """Structured policy for image observations emitted by an environment."""
+
+    def __init__(
+        self,
+        observation_space: Space[ObservationT],
+        action_space: Space[ActionT],
+        *,
+        client: StructuredActionClient,
+        instructions: str,
+        criteria: Mapping[str, Any],
+        decode: Callable[[str], ActionT],
+        normalize: Callable[[str], str] = str.strip,
+        image_detail: Optional[str] = None,
+        mm_processor_kwargs: Optional[Mapping[str, Any]] = None,
+        media_io_kwargs: Optional[Mapping[str, Mapping[str, Any]]] = None,
+    ) -> None:
+        def encode(observation: ObservationT, info: Mapping[str, Any]) -> Any:
+            if isinstance(observation, MultimodalInput):
+                return observation
+            kwargs = {
+                "detail": image_detail,
+                "mm_processor_kwargs": mm_processor_kwargs,
+                "media_io_kwargs": media_io_kwargs,
+            }
+            if isinstance(observation, np.ndarray):
+                if observation.ndim == 4:
+                    return MultimodalInput.from_image_arrays(
+                        observation,
+                        text=(
+                            "Frames are ordered from oldest to newest; "
+                            "the final frame is the current state."
+                        ),
+                        **kwargs,
+                    )
+                return MultimodalInput.from_image_array(observation, **kwargs)
+            if isinstance(observation, bytes):
+                return MultimodalInput.from_image_bytes(observation, **kwargs)
+            if isinstance(observation, str):
+                return MultimodalInput.from_image_url(observation, **kwargs)
+            raise PolicyError(
+                "vision observations must be uint8 arrays, image bytes, "
+                "image URLs, or MultimodalInput"
+            )
+
+        super().__init__(
+            observation_space,
+            action_space,
+            client=client,
+            instructions=instructions,
+            criteria=criteria,
+            decode=decode,
+            state_encoder=encode,
+            normalize=normalize,
+        )
+
+    @classmethod
+    def from_env(
+        cls,
+        env: gym.Env[ObservationT, ActionT],
+        *,
+        client: StructuredActionClient,
+        normalize: Callable[[str], str] = str.strip,
+        image_detail: Optional[str] = None,
+        mm_processor_kwargs: Optional[Mapping[str, Any]] = None,
+        media_io_kwargs: Optional[Mapping[str, Mapping[str, Any]]] = None,
+    ) -> "VisionPolicy[ObservationT, ActionT]":
+        spec = _decision_spec(env)
+        return cls(
+            env.observation_space,
+            env.action_space,
+            client=client,
+            instructions=spec.instructions,
+            criteria=spec.criteria,
+            decode=spec.decode,
+            normalize=normalize,
+            image_detail=image_detail,
+            mm_processor_kwargs=mm_processor_kwargs,
+            media_io_kwargs=media_io_kwargs,
+        )
+
+
+class InlineAsyncPolicy(
+    AsyncPolicy[ObservationT, ActionT],
+    Generic[ObservationT, ActionT],
+):
+    """Expose a genuinely quick synchronous policy to an async runner."""
+
+    def __init__(
+        self,
+        policy: SyncPolicy[ObservationT, ActionT],
+    ) -> None:
+        super().__init__(policy.observation_space, policy.action_space)
+        self.policy = policy
+
+    def reset(
+        self,
+        *,
+        seed: Optional[int] = None,
+        options: Optional[Mapping[str, Any]] = None,
+    ) -> None:
+        self.policy.reset(seed=seed, options=options)
+
+    async def act(
+        self,
+        observation: ObservationT,
+        *,
+        info: Optional[Mapping[str, Any]] = None,
+    ) -> PolicyDecision[ActionT]:
+        return self.policy.act(observation, info=info)
+
+    async def aclose(self) -> None:
+        self.policy.close()
+
+
+class ExecutorAsyncPolicy(
+    AsyncPolicy[ObservationT, ActionT],
+    Generic[ObservationT, ActionT],
+):
+    """Run a CPU-heavy synchronous policy in an executor."""
+
+    def __init__(
+        self,
+        policy: SyncPolicy[ObservationT, ActionT],
+        *,
+        executor: Optional[Executor] = None,
+    ) -> None:
+        super().__init__(policy.observation_space, policy.action_space)
+        self.policy = policy
+        self.executor = executor
+
+    def reset(
+        self,
+        *,
+        seed: Optional[int] = None,
+        options: Optional[Mapping[str, Any]] = None,
+    ) -> None:
+        self.policy.reset(seed=seed, options=options)
+
+    async def act(
+        self,
+        observation: ObservationT,
+        *,
+        info: Optional[Mapping[str, Any]] = None,
+    ) -> PolicyDecision[ActionT]:
+        loop = asyncio.get_running_loop()
+        return await loop.run_in_executor(
+            self.executor,
+            partial(self.policy.act, observation, info=info),
+        )
+
+    async def aclose(self) -> None:
+        self.policy.close()

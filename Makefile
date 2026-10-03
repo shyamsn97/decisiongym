@@ -47,17 +47,17 @@ clean-test: ## remove test and coverage artifacts
 	rm -fr .pytest_cache
 
 lint: ## check style with flake8
-	isort --profile black jevgym
-	black jevgym
-	flake8 jevgym
+	isort --profile black decisionworld
+	black decisionworld
+	flake8 decisionworld
 
 install: clean lint
 	python -m pip install . --upgrade
 
 doc:
 	rm -r docs/reference/
-	pdocs as_markdown jevgym -o docs/reference
-	rm docs/reference/jevgym/index.md
+	pdocs as_markdown decisionworld -o docs/reference
+	rm docs/reference/decisionworld/index.md
 	cp examples/*.ipynb docs/examples/
 	cp README.md docs/index.md
 
@@ -69,7 +69,7 @@ commit: install test doc
 	git commit -a
 
 test:
-	python -m pytest --cov=jevgym/ --cov-report html:tests/cov-report tests/
+	python -m pytest --cov=decisionworld/ --cov-report html:tests/cov-report tests/
 
 test-html: test
 	$(BROWSER) tests/cov-report/index.html

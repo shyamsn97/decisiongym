@@ -54,5 +54,8 @@ mlruns/*
 */**/save_collection/*
 */**/cov-report/*
 */**/gradio_cached_examples/*
+docs/internal/*
+artifacts/*
+runs
 
 .DS_Store

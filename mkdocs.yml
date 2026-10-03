@@ -1,9 +1,9 @@
-# site_name: REPLACE_jevgym
+# site_name: REPLACE_DECISIONWORLD
 # copyright: Copyright (c) 2023-present REPLACE_FULL_NAME <REPLACE_EMAIL>
 
 
 # mkdocs.yml
-site_name: jevgym Docs
+site_name: DecisionWorld Docs
 
 theme:
   name: material
