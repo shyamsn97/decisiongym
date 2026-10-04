@@ -147,7 +147,7 @@ def test_modal_deployment_can_deploy_from_python(monkeypatch):
     }
 
 
-def test_native_engine_calls_sglang_systemone_without_jev_extensions(monkeypatch):
+def test_native_engine_scores_text_choices_without_generation(monkeypatch):
     captured = {}
 
     def fake_urlopen(http_request, timeout):
@@ -155,30 +155,36 @@ def test_native_engine_calls_sglang_systemone_without_jev_extensions(monkeypatch
         captured["payload"] = json.loads(http_request.data)
         return FakeResponse(
             {
+                "object": "decisions",
                 "model": "test-model",
+                "prompt_format_version": 1,
                 "answers": {
                     "action": {
                         "type": "choice",
                         "choice": "right",
-                        "confidence": 0.6,
-                        "probabilities": {"left": 0.4, "right": 0.6},
-                        "x_label_mass": 0.7,
+                        "probabilities": {"left": 0.1, "right": 0.9},
+                        "label_mass": 0.99,
                     }
                 },
-                "usage": {"input_tokens": 20, "output_tokens": 0},
+                "usage": {"prompt_tokens": 20, "completion_tokens": 0},
             }
         )
 
     monkeypatch.setattr(module, "urlopen", fake_urlopen)
     result = asyncio.run(SGLangNativeEngine("http://sglang.test").decide(request()))
 
-    assert captured["url"] == "http://sglang.test/v1/systemone"
-    assert "decision_method" not in captured["payload"]
+    assert captured["url"] == "http://sglang.test/v1/decisions"
+    assert captured["payload"]["input"] == {"player": {"x": 2}}
+    assert captured["payload"]["questions"][0]["options"] == [
+        {"name": "left", "description": "Go left"},
+        {"name": "right", "description": "Go right"},
+    ]
     assert result.answers["action"].value == "right"
-    assert result.metadata["label_mass"] == {"action": 0.7}
+    assert result.input_tokens == 20
+    assert result.metadata["label_mass"] == {"action": 0.99}
 
 
-def test_native_engine_routes_image_messages_through_constrained_chat(monkeypatch):
+def test_native_engine_routes_image_messages_through_native_decisions(monkeypatch):
     captured = {}
 
     def fake_urlopen(http_request, timeout):
@@ -186,25 +192,18 @@ def test_native_engine_routes_image_messages_through_constrained_chat(monkeypatc
         captured["payload"] = json.loads(http_request.data)
         return FakeResponse(
             {
+                "object": "decisions",
                 "model": "qwen-vl",
-                "choices": [
-                    {
-                        "message": {"role": "assistant", "content": "B"},
-                        "logprobs": {
-                            "content": [
-                                {
-                                    "token": "B",
-                                    "logprob": -0.1,
-                                    "top_logprobs": [
-                                        {"token": "A", "logprob": -2.0},
-                                        {"token": "B", "logprob": -0.1},
-                                    ],
-                                }
-                            ]
-                        },
+                "prompt_format_version": 1,
+                "answers": {
+                    "action": {
+                        "type": "choice",
+                        "choice": "jump",
+                        "probabilities": {"left": 0.1, "jump": 0.9},
+                        "label_mass": 0.98,
                     }
-                ],
-                "usage": {"prompt_tokens": 100, "completion_tokens": 1},
+                },
+                "usage": {"prompt_tokens": 100, "completion_tokens": 0},
             }
         )
 
@@ -237,11 +236,11 @@ def test_native_engine_routes_image_messages_through_constrained_chat(monkeypatc
         SGLangNativeEngine("http://sglang.test").decide(vision_request)
     )
 
-    assert captured["url"] == "http://sglang.test/v1/chat/completions"
-    assert captured["payload"]["regex"] == "[AB]"
-    assert captured["payload"]["messages"][0]["content"][0]["type"] == "image_url"
+    assert captured["url"] == "http://sglang.test/v1/decisions"
+    assert captured["payload"]["input"] == "Use the images to answer the question."
+    assert captured["payload"]["images"] == [{"url": "data:image/png;base64,AAAA"}]
     assert result.answers["action"].value == "jump"
-    assert result.metadata["decision_format"] == "vlm_choice_v1"
+    assert result.metadata["decision_format"] == "sglang_native_v1"
 
 
 def test_head_engine_uses_sequence_classification_scores(monkeypatch):

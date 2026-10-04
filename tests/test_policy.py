@@ -5,7 +5,11 @@ import numpy as np
 import pytest
 
 from decisionworld.policy import (
+    ActionProposal,
+    ActionProposalPolicy,
+    CategoricalActionPolicy,
     ExecutorAsyncPolicy,
+    GreedyActionPolicy,
     InlineAsyncPolicy,
     InvalidPolicyActionError,
     Policy,
@@ -46,10 +50,37 @@ class ChoiceClient:
 
     async def choose(self, **kwargs):
         self.calls.append(kwargs)
-        return StructuredAction(choice=self.choice)
+        return StructuredAction(choice={"action": self.choice})
 
     async def aclose(self):
         pass
+
+
+class ProposalPolicy(ActionProposalPolicy[int, int]):
+    def __init__(self):
+        super().__init__(gym.spaces.Discrete(4), gym.spaces.Discrete(4))
+        self.reset_args = None
+        self.closed = False
+
+    def reset(self, *, seed=None, options=None):
+        self.reset_args = (seed, options)
+
+    async def propose(self, observation, *, info=None):
+        return ActionProposal(
+            provider_choice={"direction": "left", "speed": "slow"},
+            probabilities={
+                "direction": {"left": 0.1, "right": 0.9},
+                "speed": {"slow": 0.75, "fast": 0.25},
+            },
+            decode=lambda choice: (
+                (2 if choice["direction"] == "right" else 0)
+                + (1 if choice["speed"] == "fast" else 0)
+            ),
+            info={"proposal": observation},
+        )
+
+    async def aclose(self):
+        self.closed = True
 
 
 def test_policy_decision_has_independent_default_info():
@@ -95,6 +126,46 @@ def test_executor_async_policy_runs_and_forwards_close():
 
     assert decision.action == 1
     assert policy.closed
+
+
+def test_greedy_action_policy_selects_modes_and_forwards_lifecycle():
+    proposal_policy = ProposalPolicy()
+    policy = GreedyActionPolicy(proposal_policy)
+
+    policy.reset(seed=7, options={"episode": 2})
+    decision = asyncio.run(policy.act(3))
+    asyncio.run(policy.aclose())
+
+    assert decision.action == 2
+    assert decision.info["choice"] == {"direction": "right", "speed": "slow"}
+    assert decision.info["provider_choice"] == {
+        "direction": "left",
+        "speed": "slow",
+    }
+    assert decision.info["selection"] == "greedy"
+    assert proposal_policy.reset_args == (7, {"episode": 2})
+    assert proposal_policy.closed
+
+
+def test_categorical_action_policy_is_seeded_and_reports_distribution_stats():
+    policy = CategoricalActionPolicy(ProposalPolicy(), temperature=0.8)
+
+    policy.reset(seed=11)
+    first = asyncio.run(policy.act(1))
+    policy.reset(seed=11)
+    second = asyncio.run(policy.act(1))
+
+    assert first.action == second.action
+    assert first.info["choice"] == second.info["choice"]
+    assert first.info["selection"] == "categorical"
+    assert first.info["temperature"] == 0.8
+    assert first.info["log_probability"] <= 0
+    assert first.info["entropy"] > 0
+
+
+def test_categorical_action_policy_rejects_invalid_temperature():
+    with pytest.raises(ValueError, match="temperature"):
+        CategoricalActionPolicy(ProposalPolicy(), temperature=0)
 
 
 def test_choice_policy_uses_environment_observation_directly():
@@ -152,7 +223,10 @@ def test_policy_from_env_reads_decision_wrapper_through_outer_wrappers():
     decision = asyncio.run(policy.act(observation, info=info))
 
     assert decision.action == 1
-    assert client.calls[0]["instructions"] == "Balance the pole."
+    assert (
+        client.calls[0]["fields"]["action"].instructions
+        == "Balance the pole."
+    )
 
 
 def test_vision_policy_converts_frame_stack_to_ordered_images():

@@ -1,9 +1,14 @@
-from decisionworld.mario.generation import (
-    LevelCandidate,
-    LevelCandidateSource,
+from decisionworld.mario.policy import (
     MarioGenerationError,
     MarioGenerationPolicy,
-    StaticLevelCandidateSource,
+    MarioSectionGenerationPolicy,
+    TileClass,
+    format_section_choice,
+    generation_fields,
+    generation_state,
+    rasterize_section_action,
+    section_generation_fields,
+    tile_field_name,
 )
 from decisionworld.mario.level import (
     LevelBackpressureError,
@@ -23,19 +28,22 @@ from decisionworld.mario.types import (
     PlayerObservation,
     PlayObservation,
 )
+from decisionworld.mario.wrappers import MarioGenerationContext
 from decisionworld.mario.world import MarioGenerationEnvironment, MarioPlayEnvironment
 
 __all__ = [
     "EditAction",
     "EditObservation",
-    "LevelCandidate",
-    "LevelCandidateSource",
     "LevelBackpressureError",
     "LevelDataEvictedError",
     "MarioConfig",
     "MarioGenerationError",
     "MarioGenerationEnvironment",
+    "MarioGenerationContext",
     "MarioGenerationPolicy",
+    "MarioSectionGenerationPolicy",
+    "format_section_choice",
+    "TileClass",
     "MarioLevel",
     "MarioPlayEnvironment",
     "PlayAction",
@@ -45,6 +53,10 @@ __all__ = [
     "PlayerObservation",
     "PlayObservation",
     "RollingLevel",
-    "StaticLevelCandidateSource",
     "StaleLevelEditError",
+    "generation_fields",
+    "generation_state",
+    "rasterize_section_action",
+    "section_generation_fields",
+    "tile_field_name",
 ]

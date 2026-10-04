@@ -1,11 +1,11 @@
 from __future__ import annotations
 
 import hashlib
-from typing import Any, Mapping, Optional
+from typing import Any, Mapping, Optional, Sequence
 
 import numpy as np
 
-from decisionworld.mario.generation import LevelCandidate
+from decisionworld.mario.policy import TileClass, generation_fields, generation_state
 from decisionworld.mario.types import (
     PLAYER_ACTION_CRITERIA,
     EditObservation,
@@ -52,23 +52,32 @@ def play_decision_record(
 
 def generation_decision_record(
     observation: EditObservation,
-    candidates: Mapping[str, LevelCandidate],
-    targets: Mapping[str, float],
+    targets: Mapping[str, Mapping[str, float]],
     *,
+    tile_classes: Mapping[str, TileClass],
+    goal: str,
+    demonstrations: Sequence[Mapping[str, Any]] = (),
     run_id: str,
     episode_id: str,
     level_id_value: str,
     region_id: str,
+    info: Optional[Mapping[str, Any]] = None,
 ) -> DecisionRecord:
-    criteria = {
-        key: {
-            "description": to_json_tree(candidate.description),
-            "preview": None if candidate.preview is None else list(candidate.preview),
-            "motif": candidate.motif,
-            "difficulty": candidate.difficulty,
-            "tags": list(candidate.tags),
+    sample = np.asarray(observation["level_window"])
+    fields = generation_fields(
+        (sample.shape[0], 1),
+        {
+            name: tile_class.description
+            for name, tile_class in tile_classes.items()
+        },
+    )
+    questions = {
+        name: {
+            "type": "choice",
+            "instructions": to_json_tree(field.instructions),
+            "criteria": to_json_tree(field.criteria),
         }
-        for key, candidate in candidates.items()
+        for name, field in fields.items()
     }
     return DecisionRecord(
         domain="mario",
@@ -78,15 +87,15 @@ def generation_decision_record(
         level_id=level_id_value,
         group_id=level_id_value,
         region_id=region_id,
-        state=to_json_tree(observation),
-        questions={
-            "action": {
-                "type": "choice",
-                "instructions": "Choose the next Mario level patch.",
-                "criteria": criteria,
-            }
-        },
-        targets={"action": targets},
+        state=generation_state(
+            observation,
+            goal=goal,
+            tile_classes=tile_classes,
+            demonstrations=demonstrations,
+            info=info,
+        ),
+        questions=questions,
+        targets=to_json_tree(targets),
     )
 
 

@@ -2,6 +2,7 @@ import asyncio
 import json
 
 from decisionworld.structured import (
+    ChoiceField,
     OpenJevActionClient,
     SGLangActionClient,
     StructuredAction,
@@ -36,19 +37,27 @@ def test_openjev_client_maps_choice_request_and_response():
     result = asyncio.run(
         client.choose(
             state={"viewport": ["---"]},
-            instructions="Choose an action.",
-            criteria={"noop": "Wait", "jump": "Jump"},
+            fields={
+                "action": ChoiceField(
+                    instructions="Choose an action.",
+                    criteria={"noop": "Wait", "jump": "Jump"},
+                )
+            },
         )
     )
 
     assert result == StructuredAction(
-        choice="jump",
+        choice={"action": "jump"},
         info={
             "provider": "openjev",
             "model": "openjev",
             "request_id": "request-1",
-            "confidence": 0.9,
-            "probabilities": {"jump": 0.9, "noop": 0.1},
+            "fields": {
+                "action": {
+                    "confidence": 0.9,
+                    "probabilities": {"jump": 0.9, "noop": 0.1},
+                }
+            },
         },
     )
     assert client.payload == {
@@ -83,23 +92,18 @@ def test_sglang_client_accepts_image_input(monkeypatch):
         def read(self):
             return json.dumps(
                 {
+                    "object": "decisions",
                     "model": "qwen-vl",
-                    "choices": [
-                        {
-                            "logprobs": {
-                                "content": [
-                                    {
-                                        "token": "A",
-                                        "logprob": -0.05,
-                                        "top_logprobs": [
-                                            {"token": "A", "logprob": -0.05},
-                                            {"token": "B", "logprob": -3.0},
-                                        ],
-                                    }
-                                ]
-                            }
+                    "prompt_format_version": 1,
+                    "answers": {
+                        "action": {
+                            "type": "choice",
+                            "choice": "left",
+                            "probabilities": {"left": 0.95, "right": 0.05},
+                            "label_mass": 0.99,
                         }
-                    ],
+                    },
+                    "usage": {"prompt_tokens": 100, "completion_tokens": 0},
                 }
             ).encode("utf-8")
 
@@ -118,12 +122,17 @@ def test_sglang_client_accepts_image_input(monkeypatch):
     action = asyncio.run(
         client.choose(
             state=image,
-            instructions="Choose the next move.",
-            criteria={"left": "Move left", "right": "Move right"},
+            fields={
+                "action": ChoiceField(
+                    instructions="Choose the next move.",
+                    criteria={"left": "Move left", "right": "Move right"},
+                )
+            },
         )
     )
 
-    assert captured["url"] == "http://sglang.test/v1/chat/completions"
-    image_url = captured["payload"]["messages"][0]["content"][0]["image_url"]["url"]
+    assert captured["url"] == "http://sglang.test/v1/decisions"
+    assert captured["payload"]["input"] == "Current frame."
+    image_url = captured["payload"]["images"][0]["url"]
     assert image_url.startswith("data:image/png;base64,")
-    assert action.choice == "left"
+    assert action.choice == {"action": "left"}

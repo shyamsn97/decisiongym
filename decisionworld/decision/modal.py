@@ -17,6 +17,9 @@ class ModalSGLangDeployment:
     served_model_name: Optional[str] = None
     gpu: str = "L40S"
     image: str = "lmsysorg/sglang:dev"
+    force_image_build: bool = False
+    install_sglang_nightly: bool = False
+    sglang_nightly_revision: str = "main"
     port: int = 8000
     extra_args: Tuple[str, ...] = ()
     secret_names: Tuple[str, ...] = ()
@@ -50,9 +53,19 @@ class ModalSGLangDeployment:
             ) from error
 
         app = modal.App(self.app_name)
+        image = modal.Image.from_registry(
+            self.image,
+            force_build=self.force_image_build,
+        )
+        if self.install_sglang_nightly:
+            image = image.run_commands(
+                "uv pip install --python /opt/sglang/bin/python "
+                "--reinstall --no-deps "
+                "'sglang @ git+https://github.com/sgl-project/sglang.git@"
+                f"{self.sglang_nightly_revision}#subdirectory=python'",
+            )
         image = (
-            modal.Image.from_registry(self.image)
-            .entrypoint([])
+            image.entrypoint([])
             .env({"HF_HOME": self.cache_path})
             .pip_install("gymnasium>=0.29,<2")
             .add_local_python_source("decisionworld", copy=True)

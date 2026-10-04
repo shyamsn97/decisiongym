@@ -20,21 +20,31 @@ class StructuredActionError(Exception):
 
 @dataclass(frozen=True)
 class StructuredAction:
-    choice: str
+    """One JSON action mapping returned by a structured decision provider."""
+
+    choice: Mapping[str, Any]
     info: Mapping[str, Any] = field(default_factory=dict)
 
 
+@dataclass(frozen=True)
+class ChoiceField:
+    """One classified field in a JSON choice mapping."""
+
+    instructions: Any
+    criteria: Mapping[str, Any]
+
+
 class StructuredActionClient(ABC):
-    """Provider-neutral client for choosing one named action."""
+    """Provider-neutral client for choosing one JSON action mapping."""
 
     @abstractmethod
     async def choose(
         self,
         *,
         state: Any,
-        instructions: str,
-        criteria: Mapping[str, Any],
+        fields: Mapping[str, ChoiceField],
     ) -> StructuredAction:
+        """Classify every field and return their choices as one mapping."""
         raise NotImplementedError
 
     async def aclose(self) -> None:
@@ -59,35 +69,39 @@ class JevActionClient(StructuredActionClient):
         self,
         *,
         state: Any,
-        instructions: str,
-        criteria: Mapping[str, Any],
+        fields: Mapping[str, ChoiceField],
     ) -> StructuredAction:
         choice_factory = self._choice_factory or _load_jev_choice()
         response = await self.client.system_one(
             state=state,
             questions={
-                "action": choice_factory(
-                    instructions=instructions,
-                    criteria=criteria,
+                name: choice_factory(
+                    instructions=field.instructions,
+                    criteria=field.criteria,
                 )
+                for name, field in fields.items()
             },
             model=self.model,
         )
-        answer = response.choices["action"]
         request_id = getattr(response, "request_id", None)
         if request_id is None:
             request_id = getattr(response, "id", None)
+        answers = {name: response.choices[name] for name in fields}
         return StructuredAction(
-            choice=str(answer.choice),
+            choice={name: str(answer.choice) for name, answer in answers.items()},
             info={
                 "provider": "jev",
                 "model": self.model,
                 "request_id": request_id,
-                "confidence": getattr(answer, "confidence", None),
-                "probabilities": getattr(answer, "probabilities", None),
+                "fields": {
+                    name: {
+                        "confidence": getattr(answer, "confidence", None),
+                        "probabilities": getattr(answer, "probabilities", None),
+                    }
+                    for name, answer in answers.items()
+                },
             },
         )
-
 
 class _HttpSystemOneActionClient(StructuredActionClient):
     """Shared HTTP adapter for System One choice endpoints."""
@@ -111,8 +125,7 @@ class _HttpSystemOneActionClient(StructuredActionClient):
         self,
         *,
         state: Any,
-        instructions: str,
-        criteria: Mapping[str, Any],
+        fields: Mapping[str, ChoiceField],
     ) -> StructuredAction:
         loop = asyncio.get_running_loop()
         data = await loop.run_in_executor(
@@ -122,13 +135,13 @@ class _HttpSystemOneActionClient(StructuredActionClient):
                 _system_one_payload(
                     model=self.model,
                     state=state,
-                    instructions=instructions,
-                    criteria=criteria,
+                    fields=fields,
                 ),
             ),
         )
         return _system_one_action(
             data,
+            field_names=tuple(fields),
             provider=self.provider,
             fallback_model=self.model,
         )
@@ -183,7 +196,7 @@ class OpenJevActionClient(_HttpSystemOneActionClient):
 
 
 class SGLangActionClient(_HttpSystemOneActionClient):
-    """Call SGLang's native System One decision endpoint directly."""
+    """Score compact labeled choices with an SGLang server."""
 
     def __init__(
         self,
@@ -210,82 +223,90 @@ class SGLangActionClient(_HttpSystemOneActionClient):
         self,
         *,
         state: Any,
-        instructions: str,
-        criteria: Mapping[str, Any],
+        fields: Mapping[str, ChoiceField],
     ) -> StructuredAction:
-        if not isinstance(state, MultimodalInput):
-            return await super().choose(
-                state=state,
-                instructions=instructions,
-                criteria=criteria,
-            )
         payload = {
             "model": self.model,
-            "messages": list(state.messages),
             "questions": {
-                "action": {
+                name: {
                     "type": "choice",
-                    "instructions": instructions,
-                    "criteria": dict(criteria),
+                    "instructions": field.instructions,
+                    "criteria": dict(field.criteria),
                 }
+                for name, field in fields.items()
             },
-            "mm_processor_kwargs": state.mm_processor_kwargs,
-            "media_io_kwargs": state.media_io_kwargs,
         }
+        if isinstance(state, MultimodalInput):
+            payload.update(
+                {
+                    "messages": list(state.messages),
+                    "mm_processor_kwargs": state.mm_processor_kwargs,
+                    "media_io_kwargs": state.media_io_kwargs,
+                }
+            )
+        else:
+            payload["state"] = state
         result = await self._engine.decide(SystemOneRequest.from_dict(payload))
         return _system_one_action(
             result.to_dict(),
+            field_names=tuple(fields),
             provider=self.provider,
             fallback_model=self.model,
         )
-
 
 def _system_one_payload(
     *,
     model: str,
     state: Any,
-    instructions: str,
-    criteria: Mapping[str, Any],
+    fields: Mapping[str, ChoiceField],
 ) -> Mapping[str, Any]:
-    payload = {
+    return {
         "model": model,
         "state": state,
         "questions": {
-            "action": {
+            name: {
                 "type": "choice",
-                "instructions": instructions,
-                "criteria": dict(criteria),
+                "instructions": field.instructions,
+                "criteria": dict(field.criteria),
             }
+            for name, field in fields.items()
         },
     }
-    return payload
 
 
 def _system_one_action(
     data: Mapping[str, Any],
     *,
+    field_names: tuple[str, ...],
     provider: str,
     fallback_model: str,
 ) -> StructuredAction:
-    try:
-        answer = data["answers"]["action"]
-        choice = str(answer["choice"])
-    except (KeyError, TypeError) as error:
-        raise StructuredActionError(f"{provider} returned no action choice") from error
+    raw_answers = data.get("answers")
+    if not isinstance(raw_answers, Mapping):
+        raise StructuredActionError(f"{provider} returned no choice mapping")
+    choice = {}
+    fields = {}
+    for name in field_names:
+        answer = raw_answers.get(name)
+        if not isinstance(answer, Mapping) or answer.get("choice") is None:
+            raise StructuredActionError(
+                f"{provider} returned no choice for field {name!r}"
+            )
+        choice[name] = str(answer["choice"])
+        fields[name] = {
+            "confidence": answer.get("confidence"),
+            "probabilities": answer.get("probabilities"),
+        }
     metadata = data.get("metadata")
     info = {
         "provider": provider,
         "model": data.get("model", fallback_model),
         "request_id": data.get("request_id"),
-        "confidence": answer.get("confidence"),
-        "probabilities": answer.get("probabilities"),
+        "fields": fields,
     }
     if isinstance(metadata, Mapping) and metadata.get("engine") is not None:
         info["engine"] = metadata["engine"]
-    return StructuredAction(
-        choice=choice,
-        info=info,
-    )
+    return StructuredAction(choice=choice, info=info)
 
 
 def _load_jev_choice() -> Callable[..., Any]:

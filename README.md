@@ -242,17 +242,18 @@ The caller owns the supplied TypeSafe SDK client's lifecycle.
 
 ## Jev level generation
 
-Jev selects among complete valid patches proposed by a candidate source:
+For zero-shot Jev, the example predicts two consecutive two-column sections:
 
 ```python
-from decisionworld import MarioGenerationPolicy
+from decisionworld import CategoricalActionPolicy, MarioSectionGenerationPolicy
 
-generator = MarioGenerationPolicy(
+base_policy = MarioSectionGenerationPolicy(
     edit_env.observation_space,
     edit_env.action_space,
     client=JevActionClient(jev),
-    source=candidate_source,
+    tile_classes=tile_classes,
 )
+generator = CategoricalActionPolicy(base_policy, temperature=0.8)
 
 observation, info = edit_env.reset()
 decision = await generator.act(observation, info=info)
@@ -261,14 +262,15 @@ observation, reward, terminated, truncated, info = edit_env.step(
 )
 ```
 
-Each `LevelCandidate` contains a stable key, tile array, description, and
-optional ASCII preview. Jev sees the current context and candidate
-descriptions, then chooses one named candidate. Candidate production can be
-procedural, template-based, or LLM-backed without changing the Jev policy.
-Candidates may also declare a motif, normalized difficulty, and tags. The
-policy remembers the last three selections, cycles through setup, build,
-challenge, and recovery phases, asks Jev not to repeat recent motifs, and
-forces a recovery phase when `info["recent_deaths"] >= 2`.
+The returned semantic action contains two mappings such as
+`{"type": "pipe", "height": 3}`. Each section can be `empty`, `block`,
+`floating_block`, or `pipe`; the decoder emits a concrete 14×4 tile region and
+constructs valid paired pipe tops and bodies. Wrap the proposal policy with
+`CategoricalActionPolicy` for seeded sampling or `GreedyActionPolicy` for
+deterministic argmax selection. Both wrappers operate on provider probabilities
+and are domain-independent. `MarioGenerationPolicy` remains available for
+unrestricted direct per-tile actions. The example sends the five immediately
+preceding columns as compact ASCII rows.
 
 ### Run Jev on a static Mario level
 

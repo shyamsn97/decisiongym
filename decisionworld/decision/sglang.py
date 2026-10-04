@@ -18,6 +18,7 @@ from decisionworld.decision.types import (
     DecisionAnswer,
     DecisionError,
     DecisionMethod,
+    DecisionQuestion,
     QuestionType,
     SystemOneRequest,
     SystemOneResult,
@@ -235,9 +236,41 @@ class _SystemOneHttpEngine(DecisionEngine):
 
 
 class SGLangNativeEngine(_SystemOneHttpEngine):
-    """Use SGLang's native candidate-scored ``/v1/systemone`` route."""
+    """Score typed questions without generation through ``/v1/decisions``."""
 
     method = DecisionMethod.SGLANG
+
+    async def decide(self, request: SystemOneRequest) -> SystemOneResult:
+        if request.tools:
+            raise SGLangError("native decision serving does not support tools")
+        if request.mm_processor_kwargs or request.media_io_kwargs:
+            raise SGLangError(
+                "native /v1/decisions does not accept multimodal processor overrides"
+            )
+        decision_input, images = _native_decision_input(request)
+        payload = {
+            "model": request.model,
+            "input": decision_input,
+            "questions": [
+                _native_decision_question(name, question)
+                for name, question in request.questions.items()
+            ],
+            "prompt_format_version": 1,
+        }
+        if images:
+            payload["images"] = images
+        data = await asyncio.get_running_loop().run_in_executor(
+            None,
+            partial(
+                _request_json,
+                self.base_url,
+                "/v1/decisions",
+                payload,
+                timeout=self.timeout,
+            ),
+        )
+        return _native_decision_result(data, request, engine=self.name)
+
     name = "sglang_native"
 
 
@@ -409,6 +442,134 @@ def multimodal_choice_messages(
     else:
         output.append({"role": "user", "content": [text_part]})
     return output
+
+
+def _native_decision_input(
+    request: SystemOneRequest,
+) -> Tuple[Any, Sequence[Mapping[str, Any]]]:
+    if request.messages is None:
+        return request.state, ()
+    if len(request.messages) != 1 or request.messages[0].get("role") != "user":
+        raise SGLangError("native /v1/decisions accepts one input, not a chat history")
+    content = request.messages[0].get("content")
+    if isinstance(content, str):
+        return content, ()
+    if not isinstance(content, list):
+        raise SGLangError("the decision input has invalid message content")
+    text = []
+    images = []
+    for part in content:
+        if not isinstance(part, Mapping):
+            raise SGLangError("the decision input has an invalid content part")
+        if part.get("type") == "text":
+            value = part.get("text")
+            if not isinstance(value, str):
+                raise SGLangError("a decision text part must contain text")
+            text.append(value)
+        elif part.get("type") == "image_url":
+            image = part.get("image_url")
+            if not isinstance(image, Mapping) or not isinstance(image.get("url"), str):
+                raise SGLangError("a decision image part must contain an image URL")
+            images.append(dict(image))
+        else:
+            raise SGLangError(
+                f"native decisions do not support content type {part.get('type')!r}"
+            )
+    decision_input = "\n".join(value for value in text if value.strip())
+    if not decision_input:
+        decision_input = "Use the images to answer the question."
+    return decision_input, tuple(images)
+
+
+def _native_decision_question(
+    question_id: str,
+    question: DecisionQuestion,
+) -> Dict[str, Any]:
+    native: Dict[str, Any] = {
+        "id": question_id,
+        "question": question.instructions,
+    }
+    if question.type is QuestionType.CHOICE:
+        if not 2 <= len(question.criteria) <= 26:
+            raise SGLangError("native choices require 2 to 26 options")
+        native.update(
+            {
+                "type": "choice",
+                "options": [
+                    {"name": str(name), "description": description}
+                    for name, description in question.criteria.items()
+                ],
+            }
+        )
+    elif question.type is QuestionType.SCORE:
+        if not 2 <= len(question.criteria) <= 10:
+            raise SGLangError("native scores require 2 to 10 levels")
+        native.update({"type": "score", "levels": list(question.criteria)})
+    else:
+        criteria = question.criteria or {}
+        native.update(
+            {
+                "type": "yes_no",
+                "yes": criteria.get("true"),
+                "no": criteria.get("false"),
+            }
+        )
+    return native
+
+
+def _native_decision_result(
+    data: Mapping[str, Any],
+    request: SystemOneRequest,
+    *,
+    engine: str,
+) -> SystemOneResult:
+    raw_answers = data.get("answers")
+    if not isinstance(raw_answers, Mapping):
+        raise SGLangError("SGLang returned no decision answers")
+    answers: Dict[str, DecisionAnswer] = {}
+    label_mass: Dict[str, float] = {}
+    for name, question in request.questions.items():
+        raw = raw_answers.get(name)
+        if not isinstance(raw, Mapping):
+            raise SGLangError(f"SGLang returned no answer for {name!r}")
+        probabilities = raw.get("probabilities")
+        if not isinstance(probabilities, Mapping):
+            probabilities = {}
+        normalized = {
+            str(option): float(probability)
+            for option, probability in probabilities.items()
+        }
+        if question.type is QuestionType.CHOICE:
+            value = raw.get("choice")
+        elif question.type is QuestionType.SCORE:
+            value = raw.get("score")
+        else:
+            value = normalized.get("yes")
+        answers[name] = DecisionAnswer(
+            type=question.type,
+            value=value,
+            probabilities=normalized,
+            confidence=max(normalized.values(), default=None),
+        )
+        if isinstance(raw.get("label_mass"), (int, float)):
+            label_mass[name] = float(raw["label_mass"])
+    usage = data.get("usage", {})
+    input_tokens = (
+        int(usage.get("prompt_tokens", usage.get("input_tokens", 0)))
+        if isinstance(usage, Mapping)
+        else 0
+    )
+    return SystemOneResult(
+        model=str(data.get("model", request.model)),
+        answers=answers,
+        engine=engine,
+        input_tokens=input_tokens,
+        metadata={
+            "decision_format": "sglang_native_v1",
+            "prompt_format_version": data.get("prompt_format_version"),
+            "label_mass": label_mass,
+        },
+    )
 
 
 def _systemone_result(

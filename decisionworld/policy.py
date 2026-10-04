@@ -13,7 +13,7 @@ import numpy as np
 import gymnasium as gym
 from gymnasium.spaces import Space
 
-from decisionworld.structured import StructuredActionClient
+from decisionworld.structured import ChoiceField, StructuredActionClient
 from decisionworld.vision import MultimodalInput
 from decisionworld.wrappers import DecisionSpec
 
@@ -120,6 +120,207 @@ class AsyncPolicy(PolicyBase[ObservationT, ActionT], ABC):
 
 
 @dataclass(frozen=True)
+class ActionProposal(Generic[ActionT]):
+    """Provider scores plus the domain decoder for one pending action."""
+
+    provider_choice: Mapping[str, str]
+    probabilities: Mapping[str, Mapping[str, float]]
+    decode: Callable[[Mapping[str, str]], ActionT]
+    format_choice: Callable[[Mapping[str, str]], Any] = dict
+    info: Mapping[str, Any] = field(default_factory=dict)
+
+
+class ActionProposalPolicy(
+    PolicyBase[ObservationT, ActionT],
+    ABC,
+    Generic[ObservationT, ActionT],
+):
+    """A policy model that scores actions without selecting one."""
+
+    @abstractmethod
+    async def propose(
+        self,
+        observation: ObservationT,
+        *,
+        info: Optional[Mapping[str, Any]] = None,
+    ) -> ActionProposal[ActionT]:
+        """Return an action distribution and its domain decoder."""
+        ...
+
+    async def aclose(self) -> None:
+        """Release asynchronous resources."""
+
+
+class ActionPolicyWrapper(
+    AsyncPolicy[ObservationT, ActionT],
+    ABC,
+    Generic[ObservationT, ActionT],
+):
+    """Base class for action selection over a proposal policy."""
+
+    def __init__(
+        self,
+        policy: ActionProposalPolicy[ObservationT, ActionT],
+    ) -> None:
+        super().__init__(policy.observation_space, policy.action_space)
+        self.policy = policy
+
+    def reset(
+        self,
+        *,
+        seed: Optional[int] = None,
+        options: Optional[Mapping[str, Any]] = None,
+    ) -> None:
+        self.policy.reset(seed=seed, options=options)
+
+    def _decision(
+        self,
+        proposal: ActionProposal[ActionT],
+        choice: Mapping[str, str],
+        *,
+        selection_info: Mapping[str, Any],
+    ) -> PolicyDecision[ActionT]:
+        action = proposal.decode(choice)
+        if not self.action_space.contains(action):
+            raise InvalidPolicyActionError(action)
+        return PolicyDecision(
+            action=action,
+            info={
+                **proposal.info,
+                "provider_choice": proposal.format_choice(
+                    proposal.provider_choice
+                ),
+                "choice": proposal.format_choice(choice),
+                **selection_info,
+            },
+        )
+
+    async def aclose(self) -> None:
+        await self.policy.aclose()
+
+
+def _valid_probabilities(
+    proposal: ActionProposal[Any],
+    field_name: str,
+) -> tuple[list[str], np.ndarray]:
+    labels = []
+    weights = []
+    for label, probability in proposal.probabilities.get(field_name, {}).items():
+        try:
+            value = float(probability)
+        except (TypeError, ValueError):
+            continue
+        if value < 0 or not np.isfinite(value):
+            continue
+        labels.append(str(label))
+        weights.append(value)
+    values = np.asarray(weights, dtype=np.float64)
+    if not labels or float(values.sum()) <= 0:
+        return [], np.asarray([], dtype=np.float64)
+    return labels, values / values.sum()
+
+
+class GreedyActionPolicy(
+    ActionPolicyWrapper[ObservationT, ActionT],
+    Generic[ObservationT, ActionT],
+):
+    """Select the highest-probability value for every proposed action field."""
+
+    async def act(
+        self,
+        observation: ObservationT,
+        *,
+        info: Optional[Mapping[str, Any]] = None,
+    ) -> PolicyDecision[ActionT]:
+        proposal = await self.policy.propose(observation, info=info)
+        choice = {}
+        fallback_fields = []
+        for name, fallback in proposal.provider_choice.items():
+            labels, probabilities = _valid_probabilities(proposal, name)
+            if labels:
+                choice[name] = labels[int(np.argmax(probabilities))]
+            else:
+                choice[name] = str(fallback)
+                fallback_fields.append(name)
+        return self._decision(
+            proposal,
+            choice,
+            selection_info={
+                "selection": "greedy",
+                "fallback_fields": fallback_fields,
+            },
+        )
+
+
+class CategoricalActionPolicy(
+    ActionPolicyWrapper[ObservationT, ActionT],
+    Generic[ObservationT, ActionT],
+):
+    """Sample each proposed field from its categorical distribution."""
+
+    def __init__(
+        self,
+        policy: ActionProposalPolicy[ObservationT, ActionT],
+        *,
+        temperature: float = 1.0,
+    ) -> None:
+        super().__init__(policy)
+        if not np.isfinite(temperature) or temperature <= 0:
+            raise ValueError("temperature must be finite and positive")
+        self.temperature = float(temperature)
+        self._rng = np.random.default_rng()
+
+    def reset(
+        self,
+        *,
+        seed: Optional[int] = None,
+        options: Optional[Mapping[str, Any]] = None,
+    ) -> None:
+        super().reset(seed=seed, options=options)
+        self._rng = np.random.default_rng(seed)
+
+    async def act(
+        self,
+        observation: ObservationT,
+        *,
+        info: Optional[Mapping[str, Any]] = None,
+    ) -> PolicyDecision[ActionT]:
+        proposal = await self.policy.propose(observation, info=info)
+        choice = {}
+        fallback_fields = []
+        log_probability = 0.0
+        entropy = 0.0
+        for name, fallback in proposal.provider_choice.items():
+            labels, probabilities = _valid_probabilities(proposal, name)
+            if not labels:
+                choice[name] = str(fallback)
+                fallback_fields.append(name)
+                continue
+            logits = np.full_like(probabilities, -np.inf)
+            positive = probabilities > 0
+            logits[positive] = np.log(probabilities[positive]) / self.temperature
+            logits -= np.max(logits)
+            probabilities = np.exp(logits)
+            probabilities /= probabilities.sum()
+            selected_index = int(self._rng.choice(len(labels), p=probabilities))
+            choice[name] = labels[selected_index]
+            log_probability += float(np.log(probabilities[selected_index]))
+            nonzero = probabilities[probabilities > 0]
+            entropy -= float(np.sum(nonzero * np.log(nonzero)))
+        return self._decision(
+            proposal,
+            choice,
+            selection_info={
+                "selection": "categorical",
+                "temperature": self.temperature,
+                "log_probability": log_probability,
+                "entropy": entropy,
+                "fallback_fields": fallback_fields,
+            },
+        )
+
+
+@dataclass(frozen=True)
 class StructuredChoiceSpec(Generic[ActionT]):
     """One provider-neutral choice request prepared by a domain policy."""
 
@@ -168,10 +369,18 @@ class StructuredChoicePolicy(
         started_at = perf_counter()
         result = await self.client.choose(
             state=spec.state,
-            instructions=spec.instructions,
-            criteria=spec.criteria,
+            fields={
+                "action": ChoiceField(
+                    instructions=spec.instructions,
+                    criteria=spec.criteria,
+                )
+            },
         )
-        choice = spec.normalize(result.choice)
+        if set(result.choice) != {"action"}:
+            raise PolicyError(
+                "structured choice client must return exactly the 'action' field"
+            )
+        choice = spec.normalize(str(result.choice["action"]))
         action = spec.decode(choice)
         if not self.action_space.contains(action):
             raise InvalidPolicyActionError(action)
@@ -182,7 +391,7 @@ class StructuredChoicePolicy(
                 **result.info,
                 **spec.info,
                 **valid_info,
-                "choice": choice,
+                "choice": {"action": choice},
                 "latency_seconds": perf_counter() - started_at,
             },
         )
