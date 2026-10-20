@@ -1,20 +1,16 @@
 from __future__ import annotations
 
+import asyncio
 from dataclasses import dataclass, field
-from typing import (
-    Any,
-    Iterator,
-    Mapping,
-    Optional,
-    Sequence,
-)
+from typing import Any, Callable, Iterator, Mapping, Optional, Sequence, Tuple
 from uuid import uuid4
 
 import gymnasium as gym
 
-from decisionworld.policy import AsyncPolicy, SyncPolicy
+from decisionworld.policy import AsyncPolicy, PolicyTrace, SyncPolicy
 from decisionworld.runtime import rollout
 from decisionworld.serialization import to_json_tree
+from decisionworld.wrappers import RecordedEpisode
 
 
 @dataclass(frozen=True)
@@ -73,6 +69,25 @@ class EpisodeRecord:
     @property
     def truncated(self) -> bool:
         return bool(self.transitions and self.transitions[-1].truncated)
+
+
+@dataclass(frozen=True)
+class TrainingEpisode:
+    """A recorded environment episode paired with its policy traces."""
+
+    group_id: str
+    episode: RecordedEpisode
+    policy_traces: Tuple[PolicyTrace, ...]
+
+    def __post_init__(self) -> None:
+        if not self.group_id:
+            raise ValueError("group_id cannot be empty")
+        if len(self.episode.transitions) != len(self.policy_traces):
+            raise ValueError("every transition requires one policy trace")
+
+    @property
+    def total_return(self) -> float:
+        return self.episode.total_return
 
 
 def collect_episode(
@@ -161,6 +176,75 @@ async def collect_episode_async(
     return EpisodeRecord(env_id, run_id, resolved_episode_id, tuple(transitions))
 
 
+async def collect_training_episode_async(
+    env: gym.Env,
+    policy: AsyncPolicy,
+    *,
+    group_id: str,
+    env_seed: Optional[int] = None,
+    policy_seed: Optional[int] = None,
+    reset_options: Optional[Mapping[str, Any]] = None,
+) -> TrainingEpisode:
+    """Run one wrapped environment and pair its episode with policy traces."""
+
+    pop_episode = getattr(env, "pop_episode", None)
+    if not callable(pop_episode):
+        raise TypeError("training collection requires an EpisodeRecorder wrapper")
+    policy.reset(seed=policy_seed, options=reset_options)
+    observation, info = env.reset(seed=env_seed, options=reset_options)
+    traces = []
+    while True:
+        decision = await policy.act(observation, info=info)
+        trace = decision.info.get("training")
+        if not isinstance(trace, PolicyTrace):
+            raise TypeError("policy decision is missing a PolicyTrace in 'training'")
+        traces.append(trace)
+        observation, _, terminated, truncated, info = env.step(decision.action)
+        if terminated or truncated:
+            break
+    episode = pop_episode()
+    if not isinstance(episode, RecordedEpisode):
+        raise TypeError("EpisodeRecorder returned an invalid episode")
+    return TrainingEpisode(group_id, episode, tuple(traces))
+
+
+async def collect_training_group_async(
+    env_factory: Callable[[], gym.Env],
+    policy_factory: Callable[[], AsyncPolicy],
+    *,
+    env_seed: int,
+    group_size: int,
+    reset_options: Optional[Mapping[str, Any]] = None,
+) -> Tuple[TrainingEpisode, ...]:
+    """Collect an RLOO group from identically seeded environments."""
+
+    if group_size < 2:
+        raise ValueError("RLOO collection requires at least two episodes")
+    group_id = str(uuid4())
+
+    async def collect_one(index: int) -> TrainingEpisode:
+        env = env_factory()
+        policy = policy_factory()
+        try:
+            return await collect_training_episode_async(
+                env,
+                policy,
+                group_id=group_id,
+                env_seed=env_seed,
+                policy_seed=env_seed + index + 1,
+                reset_options=reset_options,
+            )
+        finally:
+            try:
+                await policy.aclose()
+            finally:
+                env.close()
+
+    return tuple(
+        await asyncio.gather(*(collect_one(index) for index in range(group_size)))
+    )
+
+
 def iter_transition_dicts(
     episodes: Sequence[EpisodeRecord],
 ) -> Iterator[Mapping[str, Any]]:
@@ -171,8 +255,11 @@ def iter_transition_dicts(
 
 __all__ = [
     "EpisodeRecord",
+    "TrainingEpisode",
     "TransitionRecord",
     "collect_episode",
     "collect_episode_async",
+    "collect_training_episode_async",
+    "collect_training_group_async",
     "iter_transition_dicts",
 ]

@@ -5,6 +5,13 @@ from decisionworld.training.benchmark import (
     distribution_drift,
     summarize,
 )
+from decisionworld.training.datasets import (
+    ActorExample,
+    BeliefExample,
+    BeliefQuestion,
+    episodes_to_belief_dataset,
+    episodes_to_rloo_dataset,
+)
 from decisionworld.training.examples import (
     DECIDER,
     INDEPENDENT_HEAD,
@@ -46,7 +53,10 @@ from decisionworld.training.sglang import (
 )
 
 __all__ = [
+    "ActorExample",
     "BenchmarkResult",
+    "BeliefExample",
+    "BeliefQuestion",
     "DECIDER",
     "DecisionOutput",
     "DecisionRecord",
@@ -71,6 +81,8 @@ __all__ = [
     "distribution_drift",
     "decision_request",
     "decision_record_from_transition",
+    "episodes_to_belief_dataset",
+    "episodes_to_rloo_dataset",
     "evaluate_probabilities",
     "fit_temperature",
     "read_jsonl",

@@ -1,7 +1,8 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
-from typing import Any, Callable, Generic, Mapping, TypeVar
+from dataclasses import dataclass, field
+from typing import Any, Callable, Generic, Mapping, Optional, Sequence, Tuple, TypeVar
+from uuid import uuid4
 
 import gymnasium as gym
 
@@ -103,9 +104,132 @@ class ActionHistory(gym.Wrapper):
         return output
 
 
+def _no_episode_metrics(
+    transitions: Sequence[RecordedTransition],
+) -> Mapping[str, Any]:
+    return {}
+
+
+@dataclass(frozen=True)
+class RecordedTransition:
+    """One environment-side transition captured by an episode wrapper."""
+
+    observation: Any
+    info: Mapping[str, Any]
+    action: Any
+    reward: float
+    next_observation: Any
+    next_info: Mapping[str, Any]
+    terminated: bool
+    truncated: bool
+
+
+@dataclass(frozen=True)
+class RecordedEpisode:
+    """Completed environment episode with wrapper-computed statistics."""
+
+    episode_id: str
+    transitions: Tuple[RecordedTransition, ...]
+    total_return: float
+    length: int
+    metrics: Mapping[str, Any] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        if not self.episode_id:
+            raise ValueError("episode_id cannot be empty")
+        if self.length != len(self.transitions):
+            raise ValueError("episode length must match its transitions")
+
+
+class EpisodeRecorder(gym.Wrapper):
+    """Record generic transitions and completed-episode statistics."""
+
+    def __init__(
+        self,
+        env: gym.Env,
+        *,
+        metrics: Callable[
+            [Sequence[RecordedTransition]], Mapping[str, Any]
+        ] = _no_episode_metrics,
+    ) -> None:
+        super().__init__(env)
+        self.metrics = metrics
+        self._observation: Any = None
+        self._info: Mapping[str, Any] = {}
+        self._transitions: list[RecordedTransition] = []
+        self._completed: Optional[RecordedEpisode] = None
+
+    def reset(self, **kwargs):
+        observation, info = self.env.reset(**kwargs)
+        self._observation = observation
+        self._info = dict(info)
+        self._transitions = []
+        self._completed = None
+        return observation, info
+
+    def step(self, action):
+        if self._observation is None:
+            raise RuntimeError("reset() must be called before step()")
+        next_observation, reward, terminated, truncated, info = self.env.step(action)
+        next_info = dict(info)
+        self._transitions.append(
+            RecordedTransition(
+                observation=self._observation,
+                info=self._info,
+                action=action,
+                reward=float(reward),
+                next_observation=next_observation,
+                next_info=next_info,
+                terminated=bool(terminated),
+                truncated=bool(truncated),
+            )
+        )
+        self._observation = next_observation
+        self._info = next_info
+        if terminated or truncated:
+            total_return = sum(item.reward for item in self._transitions)
+            episode_metrics = dict(self.metrics(tuple(self._transitions)))
+            reserved = {"return", "length"} & set(episode_metrics)
+            if reserved:
+                raise ValueError(
+                    f"episode metrics cannot replace reserved keys: {sorted(reserved)!r}"
+                )
+            self._completed = RecordedEpisode(
+                episode_id=str(uuid4()),
+                transitions=tuple(self._transitions),
+                total_return=total_return,
+                length=len(self._transitions),
+                metrics=episode_metrics,
+            )
+            next_info = dict(next_info)
+            next_info["episode"] = {
+                "return": total_return,
+                "length": len(self._transitions),
+                **episode_metrics,
+            }
+            self._info = next_info
+        return (
+            next_observation,
+            float(reward),
+            bool(terminated),
+            bool(truncated),
+            next_info,
+        )
+
+    def pop_episode(self) -> RecordedEpisode:
+        if self._completed is None:
+            raise RuntimeError("the episode has not finished")
+        episode = self._completed
+        self._completed = None
+        return episode
+
+
 __all__ = [
     "ActionHistory",
     "ActionSpec",
     "DecisionSpec",
     "DecisionWrapper",
+    "EpisodeRecorder",
+    "RecordedEpisode",
+    "RecordedTransition",
 ]

@@ -14,6 +14,8 @@ from decisionworld.policy import (
     InvalidPolicyActionError,
     Policy,
     PolicyDecision,
+    PolicyInput,
+    PolicyTrace,
     SyncPolicy,
     VisionPolicy,
 )
@@ -168,6 +170,48 @@ def test_categorical_action_policy_rejects_invalid_temperature():
         CategoricalActionPolicy(ProposalPolicy(), temperature=0)
 
 
+def test_categorical_policy_attaches_trace_from_policy_input():
+    class TrainableProposal(ProposalPolicy):
+        async def propose(self, observation, *, info=None):
+            return ActionProposal(
+                provider_choice={"action": "left"},
+                probabilities={"action": {"left": 0.25, "right": 0.75}},
+                decode=lambda choice: {"left": 0, "right": 1}[choice["action"]],
+                info={
+                    "policy_input": PolicyInput(
+                        input_ids=(10, 11),
+                        answer_token_index=1,
+                        label_token_ids=(20, 21),
+                        option_ids=("left", "right"),
+                    ),
+                    "model_version": "checkpoint-1",
+                },
+            )
+
+    policy = CategoricalActionPolicy(TrainableProposal())
+    policy.reset(seed=4)
+    decision = asyncio.run(policy.act(1))
+
+    trace = decision.info["training"]
+    assert isinstance(trace, PolicyTrace)
+    assert trace.policy_input.option_ids == ("left", "right")
+    assert trace.selected_option == decision.action
+    assert trace.probabilities == pytest.approx((0.25, 0.75))
+    assert trace.log_probability == pytest.approx(
+        np.log(trace.probabilities[trace.selected_option])
+    )
+
+
+def test_policy_input_rejects_mismatched_options():
+    with pytest.raises(ValueError, match="equal length"):
+        PolicyInput(
+            input_ids=(1,),
+            answer_token_index=0,
+            label_token_ids=(2, 3),
+            option_ids=("left",),
+        )
+
+
 def test_choice_policy_uses_environment_observation_directly():
     client = ChoiceClient("right")
     policy = Policy(
@@ -223,10 +267,7 @@ def test_policy_from_env_reads_decision_wrapper_through_outer_wrappers():
     decision = asyncio.run(policy.act(observation, info=info))
 
     assert decision.action == 1
-    assert (
-        client.calls[0]["fields"]["action"].instructions
-        == "Balance the pole."
-    )
+    assert client.calls[0]["fields"]["action"].instructions == "Balance the pole."
 
 
 def test_vision_policy_converts_frame_stack_to_ordered_images():

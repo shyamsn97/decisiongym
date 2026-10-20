@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import math
 from abc import ABC, abstractmethod
 from concurrent.futures import Executor
 from dataclasses import dataclass, field
@@ -8,9 +9,8 @@ from functools import partial
 from time import perf_counter
 from typing import Any, Callable, Generic, Mapping, Optional, TypeVar
 
-import numpy as np
-
 import gymnasium as gym
+import numpy as np
 from gymnasium.spaces import Space
 
 from decisionworld.structured import ChoiceField, StructuredActionClient
@@ -63,6 +63,58 @@ class PolicyDecision(Generic[ActionT]):
 
     action: ActionT
     info: Mapping[str, Any] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class PolicyInput:
+    """Exact rendered model input used to score one decision."""
+
+    input_ids: tuple[int, ...]
+    answer_token_index: int
+    label_token_ids: tuple[int, ...]
+    option_ids: tuple[str, ...]
+    multimodal_inputs: Optional[Mapping[str, Any]] = None
+
+    def __post_init__(self) -> None:
+        if not self.input_ids:
+            raise ValueError("policy input_ids cannot be empty")
+        if not 0 <= self.answer_token_index < len(self.input_ids):
+            raise ValueError("answer_token_index is outside input_ids")
+        if len(self.label_token_ids) < 2:
+            raise ValueError("a policy input requires at least two labels")
+        if len(self.label_token_ids) != len(self.option_ids):
+            raise ValueError("label_token_ids and option_ids must have equal length")
+        if len(set(self.option_ids)) != len(self.option_ids):
+            raise ValueError("option_ids must be unique")
+
+
+@dataclass(frozen=True)
+class PolicyTrace:
+    """Rendered input and sampled action metadata recorded during a rollout."""
+
+    policy_input: PolicyInput
+    selected_option: int
+    log_probability: float
+    probabilities: tuple[float, ...]
+    model_version: str
+
+    def __post_init__(self) -> None:
+        option_count = len(self.policy_input.option_ids)
+        if not 0 <= self.selected_option < option_count:
+            raise ValueError("selected_option is outside the policy options")
+        if len(self.probabilities) != option_count:
+            raise ValueError("probabilities must match the policy options")
+        if any(
+            not math.isfinite(probability) or probability < 0
+            for probability in self.probabilities
+        ):
+            raise ValueError("probabilities must be finite and non-negative")
+        if not math.isclose(sum(self.probabilities), 1.0, rel_tol=1e-6, abs_tol=1e-6):
+            raise ValueError("probabilities must sum to one")
+        if not math.isfinite(self.log_probability):
+            raise ValueError("log_probability must be finite")
+        if not self.model_version:
+            raise ValueError("model_version cannot be empty")
 
 
 class PolicyBase(ABC, Generic[ObservationT, ActionT]):
@@ -187,9 +239,7 @@ class ActionPolicyWrapper(
             action=action,
             info={
                 **proposal.info,
-                "provider_choice": proposal.format_choice(
-                    proposal.provider_choice
-                ),
+                "provider_choice": proposal.format_choice(proposal.provider_choice),
                 "choice": proposal.format_choice(choice),
                 **selection_info,
             },
@@ -218,6 +268,45 @@ def _valid_probabilities(
     if not labels or float(values.sum()) <= 0:
         return [], np.asarray([], dtype=np.float64)
     return labels, values / values.sum()
+
+
+def _training_trace(
+    proposal: ActionProposal[Any],
+    choice: Mapping[str, str],
+    probabilities: Mapping[str, Mapping[str, float]],
+    log_probability: float,
+) -> Optional[PolicyTrace]:
+    policy_input = proposal.info.get("policy_input")
+    if policy_input is None:
+        return None
+    if not isinstance(policy_input, PolicyInput):
+        raise PolicyError("proposal policy_input must be a PolicyInput")
+    if len(choice) != 1:
+        raise PolicyError("training traces require exactly one action field")
+    field_name, selected_label = next(iter(choice.items()))
+    distribution = probabilities.get(field_name)
+    if distribution is None:
+        raise PolicyError("training trace is missing the sampled distribution")
+    if set(distribution) != set(policy_input.option_ids):
+        raise PolicyError("sampled labels do not match policy_input option_ids")
+    try:
+        selected_option = policy_input.option_ids.index(selected_label)
+    except ValueError as error:
+        raise PolicyError(
+            "selected label is outside policy_input option_ids"
+        ) from error
+    model_version = proposal.info.get("model_version")
+    if not isinstance(model_version, str) or not model_version:
+        raise PolicyError("training traces require a model_version")
+    return PolicyTrace(
+        policy_input=policy_input,
+        selected_option=selected_option,
+        log_probability=log_probability,
+        probabilities=tuple(
+            float(distribution[option]) for option in policy_input.option_ids
+        ),
+        model_version=model_version,
+    )
 
 
 class GreedyActionPolicy(
@@ -290,6 +379,7 @@ class CategoricalActionPolicy(
         fallback_fields = []
         log_probability = 0.0
         entropy = 0.0
+        sampled_probabilities = {}
         for name, fallback in proposal.provider_choice.items():
             labels, probabilities = _valid_probabilities(proposal, name)
             if not labels:
@@ -302,21 +392,34 @@ class CategoricalActionPolicy(
             logits -= np.max(logits)
             probabilities = np.exp(logits)
             probabilities /= probabilities.sum()
+            sampled_probabilities[name] = {
+                label: float(probability)
+                for label, probability in zip(labels, probabilities)
+            }
             selected_index = int(self._rng.choice(len(labels), p=probabilities))
             choice[name] = labels[selected_index]
             log_probability += float(np.log(probabilities[selected_index]))
             nonzero = probabilities[probabilities > 0]
             entropy -= float(np.sum(nonzero * np.log(nonzero)))
+        selection_info: dict[str, Any] = {
+            "selection": "categorical",
+            "temperature": self.temperature,
+            "log_probability": log_probability,
+            "entropy": entropy,
+            "fallback_fields": fallback_fields,
+        }
+        trace = _training_trace(
+            proposal,
+            choice,
+            sampled_probabilities,
+            log_probability,
+        )
+        if trace is not None:
+            selection_info["training"] = trace
         return self._decision(
             proposal,
             choice,
-            selection_info={
-                "selection": "categorical",
-                "temperature": self.temperature,
-                "log_probability": log_probability,
-                "entropy": entropy,
-                "fallback_fields": fallback_fields,
-            },
+            selection_info=selection_info,
         )
 
 
