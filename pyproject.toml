@@ -3,8 +3,8 @@ requires = ["setuptools>=68"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "decisionworld"
-requires-python = ">=3.8"
+name = "decisiongym"
+requires-python = ">=3.9"
 readme = "README.md"
 version = "0.0.0"
 authors = [
@@ -16,24 +16,17 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-jev = [
-    "typesafe-sdk>=0.5.7",
-]
-server = [
-    "transformers>=4.45",
-]
 vision = [
     "pillow>=9",
 ]
-modal = [
-    "modal>=1.0",
+serve = [
+    "fastapi>=0.110,<1",
+    "uvicorn>=0.29",
 ]
 train = [
+    "peft>=0.12",
     "torch>=2.1",
-    "transformers>=4.45,<5",
-]
-vizdoom = [
-    "vizdoom>=1.2",
+    "transformers>=4.45",
 ]
 dev = [
     "black>=23",
@@ -46,4 +39,4 @@ dev = [
 ]
 
 [tool.setuptools.packages.find]
-include = ["decisionworld*"]
+include = ["decisiongym*", "envs*"]
