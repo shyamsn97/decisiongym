@@ -24,14 +24,13 @@ Full RL run (detached):
 
 from __future__ import annotations
 
-import importlib
 import json
 import os
 import shutil
 import subprocess
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence
+from typing import Any, Dict, Optional, Sequence
 
 import modal
 
@@ -82,7 +81,9 @@ train_image = (
             "TOKENIZERS_PARALLELISM": "false",
         }
     )
-    .add_local_python_source("decisiongym", "envs", copy=True)
+    .add_local_python_source("decisiongym", "envs")
+    .add_local_dir("envs/levels", "/root/envs/levels")
+    .add_local_dir("envs/mario_java", "/root/envs/mario_java")
 )
 
 
@@ -147,7 +148,9 @@ def _encode_mp4_bytes(frames: Sequence[Any], *, fps: int = 8) -> Optional[bytes]
         stderr=subprocess.DEVNULL,
     )
     assert proc.stdin is not None and proc.stdout is not None
-    raw = b"".join(np.ascontiguousarray(f[..., :3], dtype=np.uint8).tobytes() for f in frames)
+    raw = b"".join(
+        np.ascontiguousarray(f[..., :3], dtype=np.uint8).tobytes() for f in frames
+    )
     out, _ = proc.communicate(raw)
     return out if proc.returncode == 0 else None
 
@@ -193,8 +196,8 @@ def rollout_mario(
             counts[name] = counts.get(name, 0) + 1
         ep_summaries.append(
             {
-                "seed": ep.seed,
-                "steps": ep.length,
+                "seed": seed,
+                "steps": len(ep.steps),
                 "return": round(ep.total_return, 4),
                 "action_counts": counts,
             }
@@ -230,35 +233,14 @@ def train_mario_rl(
     micro_batch_size: int = 2,
     seed: int = 42,
 ) -> Dict[str, Any]:
-    import numpy as np
-    import torch
-    from PIL import Image
     from huggingface_hub import snapshot_download
     from peft import LoraConfig, get_peft_model
-    from transformers import AutoModel, AutoProcessor
 
-    from decisiongym import DecisionInput, DecisionPolicy, rollout_group
+    from decisiongym import TransformersDecisionPolicy, rollout_group
     from decisiongym.train import GRPOTrainer, RLConfig, RLOOTrainer
     from envs.mario import PlayerAction
 
-    # 1. Load LiquidAI/d1-2B cleanly WITHOUT calling model.system_one()
-    base_model = AutoModel.from_pretrained(
-        model_name,
-        trust_remote_code=True,
-        dtype=torch.bfloat16,
-        device_map="cuda",
-    )
-    processor = AutoProcessor.from_pretrained(model_name, trust_remote_code=True)
-    tokenizer = getattr(processor, "tokenizer", processor)
-
-    # Import d1's own prompt / media / state_attention helpers from its remote code package
-    pkg_name = type(base_model).__module__.rsplit(".", 1)[0]
-    prompt_mod = importlib.import_module(f"{pkg_name}.prompt")
-    media_mod = importlib.import_module(f"{pkg_name}.media")
-    attn_mod = importlib.import_module(f"{pkg_name}.attention")
-    state_attention = attn_mod.state_attention
-
-    # Attach LoRA to LFM3 attention, short-conv, and MLP layers (freeze vision_tower)
+    policy = TransformersDecisionPolicy(model_name)
     lora_cfg = LoraConfig(
         r=lora_rank,
         lora_alpha=lora_rank * 2,
@@ -278,82 +260,8 @@ def train_mario_rl(
         ],
         exclude_modules=r".*vision_tower.*",
     )
-    peft_model = get_peft_model(base_model, lora_cfg)
-    peft_model.print_trainable_parameters()
-
-    class D1LoRAPolicy(DecisionPolicy):
-        """Differentiable LiquidAI/d1-2B policy using d1's native prompt + state_attention."""
-
-        def __init__(self) -> None:
-            self.model = peft_model
-            self.device = next(self.model.parameters()).device
-
-        def _forward_one(self, item: DecisionInput) -> torch.Tensor:
-            question = {
-                "type": "choice",
-                "instructions": item.instruction,
-                "criteria": {str(aid): desc for aid, desc in item.actions.items()},
-            }
-            rendered = prompt_mod.render(
-                item.text or "Use the image to choose Mario's next action.",
-                {"action": question},
-                media_count=1 if item.frame is not None else 0,
-            )
-            # Extract the prompt string and alias -> token_id mapping from d1's renderer
-            if isinstance(rendered, tuple):
-                prompt_text = rendered[0]
-            elif hasattr(rendered, "text"):
-                prompt_text = rendered.text
-            else:
-                prompt_text = str(rendered)
-
-            aliases = prompt_mod.aliases(len(item.action_ids))
-            alias_token_ids = torch.tensor(
-                [tokenizer.encode(a, add_special_tokens=False)[-1] for a in aliases],
-                device=self.device,
-                dtype=torch.long,
-            )
-
-            if item.frame is not None:
-                img = Image.fromarray(
-                    np.ascontiguousarray(item.frame[..., :3], dtype=np.uint8)
-                )
-                images = media_mod.prepare([img]) if hasattr(media_mod, "prepare") else [img]
-                inputs = processor(
-                    text=[prompt_text],
-                    images=images,
-                    return_tensors="pt",
-                )
-            else:
-                inputs = tokenizer([prompt_text], return_tensors="pt")
-
-            inputs = {
-                k: v.to(self.device) if hasattr(v, "to") else v
-                for k, v in inputs.items()
-            }
-            prompt_len = int(inputs["input_ids"].shape[1])
-            with state_attention(self.model, [prompt_len]):
-                out = self.model(**inputs, use_cache=False)
-            last_logits = out.logits[0, -1].float()
-            return last_logits.index_select(0, alias_token_ids)
-
-        def logits(self, inputs: Sequence[DecisionInput]) -> torch.Tensor:
-            return torch.stack([self._forward_one(item) for item in inputs], dim=0)
-
-        def reference_logits(self, inputs: Sequence[DecisionInput]) -> torch.Tensor:
-            with torch.no_grad(), self.model.disable_adapter():
-                return self.logits(inputs).detach()
-
-        def parameters(self):
-            return [p for p in self.model.parameters() if p.requires_grad]
-
-        def train(self) -> None:
-            self.model.train()
-
-        def eval(self) -> None:
-            self.model.eval()
-
-    policy = D1LoRAPolicy()
+    policy.model = get_peft_model(policy.model, lora_cfg)
+    policy.model.print_trainable_parameters()
 
     run_id = (
         f"mario-{algo}-{model_name.split('/')[-1].lower()}-"
@@ -366,7 +274,9 @@ def train_mario_rl(
     config = RLConfig(
         lr=lr,
         kl_coef=kl_coef,
+        kl_target=None,
         entropy_coef=entropy_coef,
+        entropy_target=None,
         update_epochs=update_epochs,
         micro_batch_size=micro_batch_size,
     )
@@ -379,7 +289,11 @@ def train_mario_rl(
             fh.write(json.dumps(row, sort_keys=True) + "\n")
 
     history = trainer.fit(
-        {"mario": lambda: _make_mario_wrapped(timer=timer, action_repeat=action_repeat)},
+        {
+            "mario": lambda: _make_mario_wrapped(
+                timer=timer, action_repeat=action_repeat
+            )
+        },
         iterations=iterations,
         group_size=group_size,
         seed=seed,
@@ -397,7 +311,9 @@ def train_mario_rl(
         env_name="mario",
         compute_ref_logits=False,
     )
-    eval_frames = [s.input.frame for s in eval_eps[0].steps if s.input.frame is not None]
+    eval_frames = [
+        s.input.frame for s in eval_eps[0].steps if s.input.frame is not None
+    ]
     video_bytes = _encode_mp4_bytes(eval_frames, fps=8)
     if video_bytes:
         (run_dir / "gameplay.mp4").write_bytes(video_bytes)
@@ -405,10 +321,10 @@ def train_mario_rl(
     # Save LoRA adapter + merged checkpoint with d1 remote code files & auto_map preserved
     adapter_dir = run_dir / "adapter"
     merged_dir = run_dir / "merged"
-    peft_model.save_pretrained(adapter_dir)
-    merged = peft_model.merge_and_unload()
+    policy.model.save_pretrained(adapter_dir)
+    merged = policy.model.merge_and_unload()
     merged.save_pretrained(merged_dir)
-    processor.save_pretrained(merged_dir)
+    policy.processor.save_pretrained(merged_dir)
 
     base_snap = Path(snapshot_download(model_name, local_files_only=True))
     for pattern in ("*.py", "LICENSE*", "calibration.json"):
@@ -436,7 +352,7 @@ def train_mario_rl(
         "group_size": group_size,
         "history": history,
         "eval_return": round(eval_eps[0].total_return, 4),
-        "eval_steps": eval_eps[0].length,
+        "eval_steps": len(eval_eps[0].steps),
         "eval_action_counts": eval_counts,
         "merged_dir": str(merged_dir),
     }
@@ -459,6 +375,8 @@ def main(
     action_repeat: int = 8,
     lr: float = 2e-5,
     lora_rank: int = 16,
+    kl_coef: float = 0.05,
+    entropy_coef: float = 0.02,
     seed: int = 42,
     output_dir: str = "",
 ) -> None:
@@ -491,6 +409,8 @@ def main(
             action_repeat=action_repeat,
             lr=lr,
             lora_rank=lora_rank,
+            kl_coef=kl_coef,
+            entropy_coef=entropy_coef,
             seed=seed,
         )
         video_bytes = res.pop("video_bytes", None)

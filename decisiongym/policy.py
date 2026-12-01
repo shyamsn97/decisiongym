@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import base64
+import importlib
 import io
 import json
 import math
@@ -145,9 +146,7 @@ class TransformersDecisionPolicy(DecisionPolicy):
         resolved_device = device or (
             "cuda"
             if torch.cuda.is_available()
-            else "mps"
-            if torch.backends.mps.is_available()
-            else "cpu"
+            else "mps" if torch.backends.mps.is_available() else "cpu"
         )
         self.device = torch.device(resolved_device)
         self.dtype = dtype or (
@@ -155,19 +154,42 @@ class TransformersDecisionPolicy(DecisionPolicy):
         )
         self.model = model or self._load_model(model_name, trust_remote_code)
         self.processor = processor
-        self.tokenizer: Any = None
         self._label_cache: Dict[int, torch.Tensor] = {}
 
-        if not hasattr(self.model, "system_one"):
-            if self.processor is None:
-                from transformers import AutoProcessor
+        if self.processor is None:
+            from transformers import AutoProcessor
 
-                self.processor = AutoProcessor.from_pretrained(
-                    model_name, trust_remote_code=trust_remote_code
-                )
-            self.tokenizer = getattr(self.processor, "tokenizer", self.processor)
-            if getattr(self.tokenizer, "pad_token_id", None) is None:
-                self.tokenizer.pad_token = self.tokenizer.eos_token
+            self.processor = AutoProcessor.from_pretrained(
+                model_name, trust_remote_code=trust_remote_code
+            )
+        self.tokenizer = getattr(self.processor, "tokenizer", self.processor)
+        if getattr(self.tokenizer, "pad_token_id", None) is None:
+            self.tokenizer.pad_token = self.tokenizer.eos_token
+
+        # Detect Liquid d1-style System-1 models (exposes prompt/media/attention modules)
+        base = self._base_model()
+        self._d1_prompt: Any = None
+        self._d1_state_attention: Any = None
+        self._d1_image_markup: str = ""
+        self._d1_lead: str = ""
+        if hasattr(base, "system_one"):
+            pkg = type(base).__module__.rsplit(".", 1)[0]
+            self._d1_prompt = importlib.import_module(f"{pkg}.prompt")
+            media_mod = importlib.import_module(f"{pkg}.media")
+            self._d1_state_attention = importlib.import_module(
+                f"{pkg}.attention"
+            ).state_attention
+            self._d1_image_markup = media_mod.template_markup(self.processor, "image")
+            self._d1_lead = self._d1_prompt.default_lead(
+                base.config.model_type, self.tokenizer
+            )
+
+    def _base_model(self) -> Any:
+        return (
+            self.model.get_base_model()
+            if hasattr(self.model, "get_base_model")
+            else self.model
+        )
 
     def _load_model(self, model_name: str, trust_remote_code: bool) -> Any:
         from transformers import (
@@ -186,9 +208,9 @@ class TransformersDecisionPolicy(DecisionPolicy):
 
         kwargs = {"dtype": self.dtype, "trust_remote_code": trust_remote_code}
         try:
-            return AutoModelForImageTextToText.from_pretrained(
-                model_name, **kwargs
-            ).to(self.device)
+            return AutoModelForImageTextToText.from_pretrained(model_name, **kwargs).to(
+                self.device
+            )
         except Exception:
             return AutoModelForCausalLM.from_pretrained(model_name, **kwargs).to(
                 self.device
@@ -205,57 +227,59 @@ class TransformersDecisionPolicy(DecisionPolicy):
             )
         return self._label_cache[count]
 
-    def _system_one_logits(self, inputs: Sequence[DecisionInput]) -> torch.Tensor:
+    def _d1_forward_one(self, item: DecisionInput) -> torch.Tensor:
         from PIL import Image
 
-        def _req(item: DecisionInput):
-            questions = {
-                "action": {
-                    "type": "choice",
-                    "instructions": item.instruction,
-                    "criteria": {str(aid): desc for aid, desc in item.actions.items()},
-                }
-            }
-            media = (
-                [
-                    Image.fromarray(
-                        np.ascontiguousarray(item.frame[..., :3], dtype=np.uint8)
-                    )
-                ]
-                if item.frame is not None
-                else None
-            )
-            return item.text, questions, media
-
-        if len(inputs) == 1:
-            state, questions, media = _req(inputs[0])
-            outputs = [self.model.system_one(state, questions, media=media)]
-        else:
-            batch = [
-                (s, q, m) if m is not None else (s, q)
-                for s, q, m in (_req(i) for i in inputs)
-            ]
-            outputs = self.model.system_one_batch(batch)
-
-        rows = [
+        q = self._d1_prompt.Choice(
+            item.instruction,
+            {str(aid): desc for aid, desc in item.actions.items()},
+        )
+        prompt_text = self._d1_prompt.render(
+            self.tokenizer,
+            item.text or "Use the attached image to decide.",
+            q,
+            bos=self.tokenizer.bos_token or "",
+            lead=self._d1_lead,
+            media=self._d1_image_markup if item.frame is not None else "",
+        )
+        alias_ids = torch.tensor(
             [
-                math.log(
-                    max(
-                        float(
-                            out["answers"]["action"]["probabilities"].get(str(aid), 0.0)
-                        ),
-                        1e-8,
-                    )
+                tok_id
+                for _, tok_id in self._d1_prompt.aliases(
+                    self.tokenizer, [str(aid) for aid in item.action_ids]
                 )
-                for aid in item.action_ids
-            ]
-            for item, out in zip(inputs, outputs)
-        ]
-        return torch.tensor(rows, dtype=torch.float32, device=self.device)
+            ],
+            device=self.device,
+            dtype=torch.long,
+        )
+
+        if item.frame is not None:
+            img = Image.fromarray(
+                np.ascontiguousarray(item.frame[..., :3], dtype=np.uint8)
+            )
+            inputs = self.processor(
+                text=[prompt_text],
+                images=[img],
+                return_tensors="pt",
+            )
+        else:
+            inputs = self.tokenizer([prompt_text], return_tensors="pt")
+
+        inputs = {
+            k: v.to(self.device) if hasattr(v, "to") else v for k, v in inputs.items()
+        }
+        prompt_lens = torch.tensor(
+            [int(inputs["input_ids"].shape[1])],
+            device=self.device,
+            dtype=torch.long,
+        )
+        with self._d1_state_attention(self.model, prompt_lens):
+            out = self.model(**inputs, use_cache=False)
+        return out.logits[0, -1].float().index_select(0, alias_ids)
 
     def logits(self, inputs: Sequence[DecisionInput]) -> torch.Tensor:
-        if hasattr(self.model, "system_one"):
-            return self._system_one_logits(inputs)
+        if self._d1_prompt is not None:
+            return torch.stack([self._d1_forward_one(item) for item in inputs], dim=0)
         counts = {len(item.actions) for item in inputs}
         if len(counts) != 1:
             raise ValueError(f"batched logits require uniform action count: {counts}")
@@ -277,6 +301,12 @@ class TransformersDecisionPolicy(DecisionPolicy):
         idx = torch.arange(len(inputs), device=self.device)
         last_logits = output.logits[idx, positions].float()
         return last_logits.index_select(1, self._label_token_ids(next(iter(counts))))
+
+    def reference_logits(self, inputs: Sequence[DecisionInput]) -> torch.Tensor:
+        if hasattr(self.model, "disable_adapter"):
+            with torch.no_grad(), self.model.disable_adapter():
+                return self.logits(inputs).detach()
+        return super().reference_logits(inputs)
 
     def parameters(self):
         return [p for p in self.model.parameters() if p.requires_grad]
